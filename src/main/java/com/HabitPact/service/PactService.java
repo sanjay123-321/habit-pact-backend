@@ -1,69 +1,108 @@
 package com.HabitPact.service;
 
+import com.HabitPact.dto.CreatePactRequest;
+import com.HabitPact.dto.PactResponse;
 import com.HabitPact.entity.Pact;
 import com.HabitPact.entity.User;
+import com.HabitPact.exception.ApiException;
 import com.HabitPact.repository.PactRepository;
 import com.HabitPact.repository.UserRepository;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Clock;
 import java.time.LocalDate;
-import java.time.temporal.ChronoUnit;
-import java.util.Objects;
-import java.util.Optional;
+import java.util.List;
 
 @Service
 public class PactService {
 
-    @Autowired
-    PactRepository pactRepository;
-    @Autowired
-    UserRepository userRepository;
+    private final PactRepository pactRepository;
+    private final UserRepository userRepository;
+    private final Clock clock;
 
-    public Pact createPact(Long senderId, Long receiverId, String habitName){
-        Optional<User> senderUser = userRepository.findById(senderId);
-        User sender = senderUser.orElseThrow();
-        Optional<User> receiverUser = userRepository.findById(receiverId);
-        User receiver = receiverUser.orElseThrow();
-
-        Pact newPact = new Pact();
-        newPact.setHabitName(habitName);
-        newPact.setReceiver(receiver);
-        newPact.setSender(sender);
-        LocalDate startDate = LocalDate.now();
-        newPact.setStartDate(startDate);
-        return pactRepository.save(newPact);
+    public PactService(PactRepository pactRepository, UserRepository userRepository, Clock clock) {
+        this.pactRepository = pactRepository;
+        this.userRepository = userRepository;
+        this.clock = clock;
     }
 
-    public Pact checkIn(Long pactId, Long userId){
-        Optional<Pact> pact = pactRepository.findById(pactId);
-        Pact targetPact = pact.orElseThrow();
-        int streakCount = targetPact.getStreakCount();
-
-        streakCount = checkResetStreak(targetPact,streakCount);
-
-
-        if(targetPact.getSender().getId().equals(userId)){
-            targetPact.setSenderLastCheckin(LocalDate.now());
-        }else{
-            targetPact.setReceiverLastCheckin(LocalDate.now());
-        }
-
-
-
-        if(Objects.equals(targetPact.getSenderLastCheckin(),LocalDate.now()) && Objects.equals(targetPact.getReceiverLastCheckin(),LocalDate.now()))
-            ++streakCount;
-
-        targetPact.setStreakCount(streakCount);
-        return pactRepository.save(targetPact);
+    @Transactional(readOnly = true)
+    public List<PactResponse> getMyPacts(Long userId) {
+        return pactRepository.findAllForUser(userId).stream().map(p -> toResponse(p, userId)).toList();
     }
 
-    public int checkResetStreak(Pact targetPact,int streakCount){
-        if(targetPact.getSenderLastCheckin() != null && targetPact.getReceiverLastCheckin() != null){
-            if(ChronoUnit.DAYS.between(targetPact.getReceiverLastCheckin(),LocalDate.now()) > 1 || ChronoUnit.DAYS.between(targetPact.getSenderLastCheckin(),LocalDate.now()) > 1)
-                streakCount = 0;
+    @Transactional
+    public PactResponse createPact(Long userId, CreatePactRequest request) {
+        User sender = userRepository.findById(userId)
+                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "Please sign in again."));
+        User receiver = userRepository.findByUsername(request.partnerUsername())
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "No user with that username."));
+        if (receiver.getId().equals(userId)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "You can't make a pact with yourself.");
+        }
+        Pact pact = new Pact();
+        pact.setHabitName(request.habitName());
+        pact.setSender(sender);
+        pact.setReceiver(receiver);
+        pact.setStartDate(today());
+        return toResponse(pactRepository.save(pact), userId);
+    }
+
+    @Transactional
+    public PactResponse checkIn(Long pactId, Long userId) {
+        Pact pact = pactRepository.findByIdForUpdate(pactId)
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Pact not found."));
+        boolean isSender = pact.getSender().getId().equals(userId);
+        if (!isSender && !pact.getReceiver().getId().equals(userId)) {
+            // Same answer as a pact that doesn't exist, so outsiders learn nothing
+            throw new ApiException(HttpStatus.NOT_FOUND, "Pact not found.");
         }
 
-        return streakCount;
+        LocalDate today = today();
+        LocalDate myLast = isSender ? pact.getSenderLastCheckin() : pact.getReceiverLastCheckin();
+        if (today.equals(myLast)) {
+            throw new ApiException(HttpStatus.CONFLICT, "You already checked in today.");
+        }
+
+        // Work out the streak before saving today's date, or a missed day would be hidden
+        int streak = currentStreak(pact, today);
+        if (isSender) {
+            pact.setSenderLastCheckin(today);
+        } else {
+            pact.setReceiverLastCheckin(today);
+        }
+        if (today.equals(pact.getSenderLastCheckin()) && today.equals(pact.getReceiverLastCheckin())) {
+            streak++;
+        }
+        pact.setStreakCount(streak);
+        return toResponse(pactRepository.save(pact), userId);
+    }
+
+    /** The saved streak, or 0 if either partner's last check-in is older than yesterday. */
+    static int currentStreak(Pact pact, LocalDate today) {
+        LocalDate yesterday = today.minusDays(1);
+        boolean broken = isBefore(pact.getSenderLastCheckin(), yesterday)
+                || isBefore(pact.getReceiverLastCheckin(), yesterday);
+        return broken ? 0 : pact.getStreakCount();
+    }
+
+    private static boolean isBefore(LocalDate lastCheckin, LocalDate yesterday) {
+        return lastCheckin == null || lastCheckin.isBefore(yesterday);
+    }
+
+    private PactResponse toResponse(Pact pact, Long userId) {
+        LocalDate today = today();
+        boolean isSender = pact.getSender().getId().equals(userId);
+        User partner = isSender ? pact.getReceiver() : pact.getSender();
+        LocalDate mine = isSender ? pact.getSenderLastCheckin() : pact.getReceiverLastCheckin();
+        LocalDate theirs = isSender ? pact.getReceiverLastCheckin() : pact.getSenderLastCheckin();
+        return new PactResponse(pact.getId(), pact.getHabitName(), partner.getUsername(),
+                currentStreak(pact, today), pact.getStartDate(), today.equals(mine), today.equals(theirs));
+    }
+
+    private LocalDate today() {
+        return LocalDate.now(clock);
     }
 }
